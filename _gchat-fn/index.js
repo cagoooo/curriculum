@@ -10,6 +10,19 @@ const { defineSecret } = require('firebase-functions/params');
 
 const GCHAT_WEBHOOK = defineSecret('GCHAT_WEBHOOK');
 
+// Best-effort per-instance limit; Cloud Run instances do not share memory.
+const requestWindows = new Map();
+function allowRequest(ip, now = Date.now()) {
+  for (const [key, entry] of requestWindows) {
+    if (now - entry.start >= 60000) requestWindows.delete(key);
+  }
+  if (!requestWindows.has(ip) && requestWindows.size >= 5000) return false;
+  const entry = requestWindows.get(ip) || { start: now, count: 0 };
+  entry.count++;
+  requestWindows.set(ip, entry);
+  return entry.count <= 30;
+}
+
 // 狀態 → 顏色 & icon 映射
 const STATUS_MAP = {
   started: { color: '#4285F4', icon: '🔔', label: '開始處理' },
@@ -130,19 +143,36 @@ exports.notifyCurriculumChat = onRequest(
       return res.status(405).json({ error: 'Method Not Allowed' });
     }
 
+    const body = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body) ||
+        !Object.hasOwn(STATUS_MAP, body.status) ||
+        typeof body.title !== 'string' || !body.title.trim() || body.title.length > 300 ||
+        !Array.isArray(body.fields) || body.fields.length > 30 ||
+        body.fields.some(f => !f || typeof f !== 'object' || Array.isArray(f)) ||
+        (body.meta != null && (typeof body.meta !== 'object' || Array.isArray(body.meta))) ||
+        (body.footerNote != null && typeof body.footerNote !== 'string')) {
+      console.warn('Rejected invalid notification payload');
+      return res.status(400).json({ error: 'Invalid notification payload' });
+    }
+    if (!allowRequest(req.ip || 'unknown')) {
+      console.warn('Notification rate limit exceeded');
+      return res.status(429).json({ error: 'Too many requests' });
+    }
+
     const webhookUrl = GCHAT_WEBHOOK.value();
     if (!webhookUrl) {
       console.error('GCHAT_WEBHOOK secret not set');
       return res.status(500).json({ error: 'Webhook not configured' });
     }
 
-    const { status = 'info', title = '(無標題)', fields = [], footerNote = '', meta } = req.body || {};
+    const { status, title, fields, footerNote = '', meta } = body;
     const card = buildCard(status, title, fields, footerNote, meta);
 
     try {
       const result = await postToChat(webhookUrl, card);
       console.log(`Google Chat notified: ${result.status} for status=${status}`);
-      return res.status(200).json({ ok: true, chatStatus: result.status });
+      return res.status(result.status >= 200 && result.status < 300 ? 200 : 502)
+        .json({ ok: result.status >= 200 && result.status < 300, chatStatus: result.status });
     } catch (err) {
       console.error('Google Chat webhook error:', err);
       return res.status(500).json({ error: err.message });
